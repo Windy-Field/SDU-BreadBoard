@@ -4,7 +4,7 @@ import path from "node:path";
 import { readImageDownload } from "../helpers/downloads.mjs";
 import { pathToFileURL } from "node:url";
 import { complementPreset } from "../../src/experiments/presets.mjs";
-import { emptyProject, endpointPosition, portHole, BOARD } from "../../src/board/board.mjs";
+import { emptyProject, endpointPosition, portHole, BOARD, NOTES_LIMIT } from "../../src/board/board.mjs";
 import { CHIP_MODELS } from "../../src/chips/chips.mjs";
 import { sortedChipNames } from "../../src/chips/catalog.mjs";
 import originalPreset from "../fixtures/complement-original.json" with { type: "json" };
@@ -12,6 +12,7 @@ import { wirePoints, wireDisplayPaths } from "../../src/board/geometry.mjs";
 import { routeWires } from "../../src/board/routing.mjs";
 import { wiringMetrics } from "../helpers/wiring-metrics.mjs";
 import { openWorkbench } from "../helpers/announcement.mjs";
+import { LIMITS } from "../../src/storage/storage.mjs";
 
 const ROOT = process.cwd();
 const URL = pathToFileURL(path.join(ROOT, "index.html")).href;
@@ -202,6 +203,48 @@ async function testWorkspaceImport(browser) {
         assert.equal(Object.hasOwn(savedAfterDiscard.projects, discardedId), false);
     } finally {
         await page.close();
+    }
+}
+
+// 实际下载一份超过单电路上限的备份，再从普通导入入口打开并保存
+async function testLargeWorkspaceRoundTrip(browser) {
+    const source = await browser.newPage();
+    const target = await browser.newPage();
+    try {
+        await openWorkbench(source, URL);
+        const backup = { version: 1, activeId: "large-0", projects: {} };
+        const count = Math.ceil(LIMITS.fileBytes / NOTES_LIMIT);
+        for (let index = 0; index < count; index = index + 1) {
+            const project = emptyProject();
+            project.name = "整份备份 " + index;
+            project.notes = "a".repeat(NOTES_LIMIT);
+            backup.projects["large-" + index] = project;
+        }
+        await source.evaluate(seedWorkspace, backup);
+        await source.reload();
+        const content = await readImageDownload(source, "#export-workspace", "json", "breadboard-workspace.json");
+        assert.ok(content.length > LIMITS.fileBytes);
+
+        await openWorkbench(target, URL);
+        const picker = target.locator("#experiment-picker");
+        const originalCount = await picker.locator("option").count();
+        const backupFile = { name: "breadboard-workspace.json", mimeType: "application/json", buffer: content };
+        await target.locator("#import-file").setInputFiles(backupFile);
+        const lastProject = backup.projects["large-" + (count - 1)];
+        const lastOption = picker.locator("option", { hasText: lastProject.name });
+        await lastOption.waitFor({ state: "attached" });
+        const lastId = await lastOption.getAttribute("value");
+        await target.keyboard.press("Control+s");
+        const notices = target.locator("#toast-region");
+        await notices.getByText("当前实验已保存", { exact: true }).waitFor();
+        await target.reload();
+        const stored = await target.evaluate(readSavedWorkspace);
+        const exported = JSON.parse(content.toString("utf8"));
+        assert.deepEqual(stored.projects[lastId], lastProject);
+        assert.equal(Object.keys(stored.projects).length, Object.keys(exported.projects).length + originalCount);
+    } finally {
+        await source.close();
+        await target.close();
     }
 }
 
@@ -934,6 +977,7 @@ async function main() {
         await testLibraryOrder(page);
         await testUnsavedExperimentSwitch(browser);
         await testWorkspaceImport(browser);
+        await testLargeWorkspaceRoundTrip(browser);
         await testNoticeLifecycle(browser);
         await testPulseButtons(browser);
         await testOutsideBend(browser);

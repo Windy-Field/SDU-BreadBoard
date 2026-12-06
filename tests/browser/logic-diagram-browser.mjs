@@ -62,7 +62,7 @@ function controlNetwork() {
     throw new Error("没有找到加减控制网络");
 }
 
-// 检查所有元件框均不重叠，实际图纸包含连线与已编号的芯片门
+// 检查所有元件框均不重叠，实际图纸包含芯片和引脚间的导线
 function inspectDiagramGeometry() {
     const svg = document.getElementById("logic-diagram");
     const blocks = svg.querySelectorAll(".logic-component");
@@ -130,6 +130,8 @@ function readDiagramPosition(point) {
         scale: scale,
         scrollLeft: viewport.scrollLeft,
         scrollTop: viewport.scrollTop,
+        maxLeft: viewport.scrollWidth - viewport.clientWidth,
+        maxTop: viewport.scrollHeight - viewport.clientHeight,
         cursor: window.getComputedStyle(viewport).cursor
     };
 }
@@ -241,8 +243,8 @@ async function verifyDiagramNavigation(page) {
     await page.mouse.up();
     const dragged = await page.evaluate(readDiagramPosition, junction);
     assert.equal(dragged.cursor, "grab");
-    assert.ok(Math.abs(dragged.scrollLeft - start.scrollLeft - 80) <= 1);
-    assert.ok(Math.abs(dragged.scrollTop - start.scrollTop - 60) <= 1);
+    assert.ok(Math.abs(dragged.scrollLeft - Math.min(start.maxLeft, start.scrollLeft + 80)) <= 1);
+    assert.ok(Math.abs(dragged.scrollTop - Math.min(start.maxTop, start.scrollTop + 60)) <= 1);
     assert.equal(await page.locator("#logic-network").inputValue(), selected);
 
     await page.mouse.move(point.x, point.y);
@@ -250,8 +252,8 @@ async function verifyDiagramNavigation(page) {
     await page.mouse.move(point.x + 40, point.y + 30, { steps: 4 });
     await page.mouse.up({ button: "middle" });
     const middle = await page.evaluate(readDiagramPosition, point);
-    assert.ok(Math.abs(middle.scrollLeft - dragged.scrollLeft + 40) <= 1);
-    assert.ok(Math.abs(middle.scrollTop - dragged.scrollTop + 30) <= 1);
+    assert.ok(Math.abs(middle.scrollLeft - Math.max(0, dragged.scrollLeft - 40)) <= 1);
+    assert.ok(Math.abs(middle.scrollTop - Math.max(0, dragged.scrollTop - 30)) <= 1);
     assert.equal(await page.locator("#logic-network").inputValue(), selected);
     assert.deepEqual(await page.evaluate(readWirePaths), paths);
 
@@ -293,7 +295,7 @@ async function main() {
         await page.locator("#view-logic-diagram").click();
         await page.waitForFunction(diagramReady);
         assert.match(await page.locator("#logic-diagram-summary").textContent(), /5 片芯片/);
-        assert.equal(await page.locator("[data-component='U4-gate-1']").count(), 1);
+        await verifyChipFrames(page);
         const geometry = await page.evaluate(inspectDiagramGeometry);
         assert.equal(geometry.overlaps, 0);
         assert.ok(geometry.paths > 30);
@@ -323,13 +325,11 @@ async function main() {
         assert.equal(focused.outline, "none");
         assert.ok(focused.width >= 3);
         assert.deepEqual(await page.evaluate(readWirePaths), pathsBefore);
-        const gateSymbols = page.locator(".logic-gate-symbol");
-        assert.equal(await gateSymbols.first().textContent(), "=1");
         await page.screenshot({ path: path.join(SCREENSHOTS, "logic-diagram-desktop.png"), fullPage: true });
         const svg = await readImageDownload(page, "#logic-export", "svg", "breadboard-logic.svg");
         const exported = svg.toString("utf8");
         assert.match(exported, /viewBox=/);
-        assert.match(exported, /U4\.1/);
+        assert.match(exported, /U4  74LS86/);
         assert.equal(exported.includes("var(--"), false);
         const diagram = page.locator("#logic-diagram");
         const viewBox = await diagram.getAttribute("viewBox");
@@ -340,7 +340,8 @@ async function main() {
         });
         await page.locator("#logic-show-power").check();
         await page.waitForFunction(diagramReady);
-        assert.ok(await page.locator("[data-component='U1-power']").count() > 0);
+        await verifyChipFrames(page);
+        assert.equal(await page.locator("[data-component='board-VCC']").count(), 1);
         await page.locator("#logic-show-power").uncheck();
         await page.waitForFunction(diagramReady);
         for (const size of [{ width: 1600, height: 720 }, { width: 375, height: 812 }, { width: 812, height: 375 }]) {
@@ -360,11 +361,59 @@ async function main() {
         await page.setViewportSize({ width: 1600, height: 1000 });
         assert.equal(await readProject(page), before);
         assert.equal(await page.locator("#binary-result").textContent(), resultBefore);
+        await verifyLiveDiagram(page);
         assert.deepEqual(errors, []);
         console.log("逻辑图界面通过：断网生成、元件布局、分支高亮、鼠标中心缩放、滚动、左键及中键拖动、SVG导出、键盘和三种视口");
     } finally {
         await browser.close();
     }
+}
+
+// 核对验收电路每片芯片只画一个框，框内的文字来自该芯片的引脚名
+async function verifyChipFrames(page) {
+    const diagram = page.locator("#logic-diagram");
+    assert.equal(await diagram.locator(".logic-component-body").count(), 5);
+    const chip = diagram.locator("[data-component='U4']");
+    const pins = await chip.locator(".logic-pin-label").allTextContents();
+    assert.deepEqual(pins, ["1A", "1B", "1Y", "2A", "2B", "2Y", "3A", "3B", "3Y", "4A", "4B", "4Y", "GND", "VCC"]);
+}
+
+// 在同一页面加线后重开图纸，再验证连续脉冲只刷新电平
+async function verifyLiveDiagram(page) {
+    await page.locator("#from-endpoint").fill("B3:J:35");
+    await page.locator("#to-endpoint").fill("B0:A:35");
+    await page.locator("#connect-endpoints").click();
+    await page.waitForFunction(extraWireReady);
+    await page.locator("#pulse-options").click();
+    const settings = page.getByRole("dialog", { name: "脉冲设置" });
+    await settings.getByRole("checkbox", { name: "连续脉冲" }).check();
+    await settings.getByRole("button", { name: "应用" }).click();
+    await page.locator("#pulse-negative").click();
+    await page.locator("#view-logic-diagram").click();
+    await page.waitForFunction(diagramReady);
+    const input = page.locator("[data-component='board-K7']");
+    const output = page.locator("[data-component='board-L7']");
+    const network = await input.getAttribute("data-net");
+    assert.equal(await output.getAttribute("data-net"), network);
+    assert.ok(await page.locator(".logic-edge[data-net='" + network + "']").count() > 0);
+    const clock = page.locator("[data-component='board-P-']");
+    const initial = await clock.getAttribute("data-level");
+    const paths = await page.evaluate(readWirePaths);
+    await page.waitForFunction(clockLevelChanged, initial);
+    assert.deepEqual(await page.evaluate(readWirePaths), paths);
+    await page.locator("#close-logic-diagram").click();
+    await page.locator("#pulse-negative").click();
+}
+
+// 等待新导线完成自动布线并加入当前电路
+function extraWireReady() {
+    return document.getElementById("wire-count").textContent === "62";
+}
+
+// 等待已打开图纸中的脉冲端口随仿真翻转
+function clockLevelChanged(initial) {
+    const clock = document.querySelector("[data-component='board-P-']");
+    return clock && clock.dataset.level !== initial;
 }
 
 await main();

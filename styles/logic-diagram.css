@@ -25,13 +25,8 @@
 .logic-junction { fill: var(--color-ink); stroke: var(--color-surface); stroke-width: 0.8px; cursor: pointer; }
 .logic-component-body { fill: var(--color-surface); stroke: var(--color-ink); stroke-width: 1.3px; }
 .logic-component-title { fill: var(--color-ink); font: 600 13px var(--font-mono); }
-.logic-component-subtitle { fill: var(--color-muted); font: 11px var(--font-body); }
-.logic-inversion { fill: var(--color-surface); stroke: var(--color-ink); stroke-width: 1.3px; }
 .logic-pin-lead { stroke: var(--color-ink); stroke-width: 1.6px; }
-.logic-pin-number { fill: var(--color-muted); font: 9px var(--font-mono); }
-.logic-pin-label { fill: var(--color-ink); font: 11px var(--font-mono); }
-.logic-gate-symbol { fill: var(--color-ink); font: 600 18px var(--font-mono); }
-.logic-function-symbol { fill: var(--color-ink); font: 600 12px var(--font-mono); }
+.logic-pin-label { fill: var(--color-ink); font: 12px var(--font-mono); }
 .logic-power-label { fill: var(--color-muted); font: 9px var(--font-mono); }
 .logic-level-text { fill: var(--color-success); font: 11px var(--font-mono); }
 .logic-edge[data-level="X"] .logic-wire { stroke: var(--color-warning); }

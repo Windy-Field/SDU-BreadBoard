@@ -12,4 +12,7 @@ export const SHARED_WORKSPACE = {
     timeout: 4000
 };
 
+// 备份含缩进和换行，可以比共享服务写入的紧凑 JSON 更大
+export const WORKSPACE_BACKUP_MAX_BYTES = 16 * 1024 * 1024;
+
 export const SHARED_WEB_ORIGIN = "http://" + SHARED_WORKSPACE.host + ":" + SHARED_WORKSPACE.port;

@@ -2,26 +2,7 @@ import { CHIP_MODELS } from "../chips/chips.mjs";
 import { buildTopology, nodeFor, readEndpoint } from "../simulation/engine.mjs";
 import { IO_LIMIT, pinHole, portHole, endpointLabel } from "../board/board.mjs";
 
-// IEC 矩形逻辑符号与现有门类型对应，不重新推测芯片内部接法
-const GATE_SYMBOLS = { xor: "=1", and: "&", or: "≥1", nand: "&", not: "1" };
-// 复杂芯片方框内标出功能，物理脚名继续从原芯片模型读取
-const FUNCTION_SYMBOLS = {
-    "6116": "RAM 2K×8",
-    "74LS273": "REG",
-    "74LS283": "Σ",
-    "74LS138": "DEC",
-    "74LS139": "DEC",
-    "74LS151": "MUX",
-    "74LS153": "MUX",
-    "74LS85": "COMP",
-    "74LS48": "BCD",
-    "74LS74": "D",
-    "74LS112": "JK",
-    "CD4027": "JK",
-    "74LS160": "CTR",
-    "74LS161": "CTR",
-    "74LS194": "SRG"
-};
+const PIN_NAMES = new Intl.Collator("en", { numeric: true });
 
 // 从独立的连通图收集端点，生成逻辑图不会改动仿真历史
 function addTerminal(context, endpoint, label, direction, owner, pin) {
@@ -80,7 +61,7 @@ function collectBoardPorts(context) {
     }
 }
 
-// 采集芯片的真实物理脚，电源脚与 NC 记录在封装说明中
+// 采集芯片的真实物理脚，供电脚和未接的信号脚也在同一个方框中显示
 function collectChipPins(context, chip) {
     const model = CHIP_MODELS[chip.model];
     const pins = [];
@@ -98,78 +79,25 @@ function collectChipPins(context, chip) {
     return pins;
 }
 
-// 从封装脚表取指定脚，门电路直接复用芯片模型中的 gates 数组
-function gateTerminals(pins, gate) {
-    const terminals = [];
-    const seen = new Set();
-    for (const pin of gate) {
-        if (seen.has(pin)) {
-            continue;
-        }
-        seen.add(pin);
-        for (const terminal of pins) {
-            if (terminal.pin === pin) {
-                terminals.push(terminal);
-            }
-        }
-    }
-    return terminals;
+// 每片芯片只登记一个方框，内部有几路门都使用同一份引脚表
+function collectChipBlock(context, chip) {
+    const model = CHIP_MODELS[chip.model];
+    const terminals = collectChipPins(context, chip);
+    terminals.sort(comparePinNames);
+    context.blocks.push({
+        id: chip.id,
+        title: chip.id + "  " + chip.model,
+        terminals: terminals,
+        storesState: Boolean(model.sequential || model.controls || model.memory)
+    });
 }
 
-// 普通逻辑门拆成独立门，寄存器、加法器等保留为有引脚名的功能块
-function collectChipBlocks(context, chip) {
-    const model = CHIP_MODELS[chip.model];
-    const pins = collectChipPins(context, chip);
-    const powerPins = [];
-    const signalPins = [];
-    for (const terminal of pins) {
-        if (terminal.power) {
-            powerPins.push(terminal);
-        } else {
-            signalPins.push(terminal);
-        }
+// 同类引脚按名称排列，供电脚留在信号脚下方
+function comparePinNames(first, last) {
+    if (first.power !== last.power) {
+        return Number(first.power) - Number(last.power);
     }
-    // 244的四路门共用使能脚，整片显示可避免同一物理脚重复进入图纸
-    if (model.gates && !model.diagramSymbol) {
-        let symbol = GATE_SYMBOLS[model.operation];
-        if (!symbol) {
-            symbol = "&";
-        }
-        if (model.kind === "tristate") {
-            symbol = "BUF";
-        }
-        for (let index = 0; index < model.gates.length; index = index + 1) {
-            const gate = model.gates[index];
-            const inverted = model.operation === "nand" || model.operation === "not" ||
-                model.kind === "open-collector" || model.kind === "nand4" || model.kind === "cmos-nand";
-            context.blocks.push({
-                id: chip.id + "-gate-" + (index + 1),
-                chipId: chip.id,
-                title: chip.id + "." + (index + 1),
-                subtitle: chip.model,
-                symbol: symbol,
-                inverted: inverted,
-                terminals: gateTerminals(pins, gate),
-                powerPins: powerPins
-            });
-        }
-    } else {
-        let functionSymbol = FUNCTION_SYMBOLS[chip.model];
-        if (model.diagramSymbol) {
-            functionSymbol = model.diagramSymbol;
-        }
-        context.blocks.push({
-            id: chip.id,
-            chipId: chip.id,
-            title: chip.id + " · " + chip.model,
-            subtitle: model.title,
-            symbol: "",
-            functionSymbol: functionSymbol,
-            inverted: false,
-            terminals: signalPins,
-            powerPins: powerPins
-        });
-    }
+    return PIN_NAMES.compare(first.name, last.name);
 }
 
 // 只保留实际接线或多个端点共享的网络，裸导线也保留孔位端点
@@ -230,7 +158,7 @@ export function buildLogicDiagram(project, result) {
     };
     collectBoardPorts(context);
     for (const chip of project.chips) {
-        collectChipBlocks(context, chip);
+        collectChipBlock(context, chip);
     }
     const nets = collectNetworks(context, project);
     const floatingInputs = [];
@@ -239,5 +167,17 @@ export function buildLogicDiagram(project, result) {
             floatingInputs.push(terminal);
         }
     }
-    return { nets: nets, blocks: context.blocks, boardPorts: context.boardPorts, floatingInputs: floatingInputs };
+    return { nets: nets, blocks: context.blocks, boardPorts: context.boardPorts, terminals: context.terminals, floatingInputs: floatingInputs };
+}
+
+// 接线相同时沿用原网络，只从最新仿真结果刷新端口和网络电平
+export function updateDiagramLevels(diagram, result) {
+    const topology = structuredClone(result.topology);
+    const snapshot = { topology: topology, values: result.values };
+    for (const terminal of diagram.terminals.values()) {
+        terminal.level = readEndpoint(snapshot, terminal.endpoint);
+    }
+    for (const network of diagram.nets) {
+        network.level = network.members[0].level;
+    }
 }

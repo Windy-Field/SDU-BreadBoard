@@ -25,10 +25,10 @@ import { inspectCircuit } from "./simulation/diagnostics.mjs";
 import { CHIP_REFERENCES, sortedChipNames } from "./chips/catalog.mjs";
 import { WORKSPACE_KEY, READ_ONLY_KEY, newExperimentId, keepExperiment, validateWorkspace, restoreSavedProject, findBlankExperiment, loadWorkspace } from "./storage/workspace.mjs";
 import { sharedWorkspaceClient } from "./storage/shared-workspace.mjs";
-import { SHARED_WORKSPACE } from "./storage/workspace-settings.mjs";
+import { SHARED_WORKSPACE, WORKSPACE_BACKUP_MAX_BYTES } from "./storage/workspace-settings.mjs";
 import { CLOCK_SETTINGS } from "./version.mjs";
 import { applyInspectionSizes, configureInspectionDivider, resetInspectionLayout } from "./ui/inspection-layout.mjs";
-import { openLogicDiagram, bindLogicDiagram } from "./diagram/logic-diagram-view.mjs";
+import { openLogicDiagram, bindLogicDiagram, refreshLogicDiagram } from "./diagram/logic-diagram-view.mjs";
 import { bindViewportPan } from "./ui/viewport-pan.mjs";
 import { bindViewportSelection } from "./ui/viewport-selection.mjs";
 import { rectanglesIntersect, pathIntersectsRectangle } from "./ui/selection-geometry.mjs";
@@ -631,6 +631,7 @@ function renderSaveStatus() {
 function calculate(notify, action = "仿真更新") {
     const previousResult = state.result;
     state.result = simulate(state.project, state.runtime);
+    refreshLogicDiagram(state.project, state.result);
     if (previousResult && previousResult.signature !== state.result.signature) {
         resetTimingCircuit(state.timing, state.project, "接线或器件已更改，原记录已清除");
     } else {
@@ -2071,13 +2072,46 @@ function createCircuitFile(format) {
         return createBoardImage(format);
     }
     const content = JSON.stringify(state.project, null, PROJECT_JSON_INDENT);
-    return new Blob([content], { type: "application/json" });
+    const file = new Blob([content], { type: "application/json" });
+    checkCircuitFileSize(file.size);
+    return file;
 }
 
 // 导出已经写盘的整份工作区，供首次迁入或生成个人快照包使用
 function createWorkspaceFile() {
     const content = JSON.stringify(savedExperiments, null, PROJECT_JSON_INDENT);
-    return new Blob([content], { type: "application/json" });
+    const file = new Blob([content], { type: "application/json" });
+    checkWorkspaceBackupSize(file.size);
+    return file;
+}
+
+// 单份电路的导出和导入共用字节上限
+function checkCircuitFileSize(size) {
+    if (size > LIMITS.fileBytes) {
+        throw new Error("单份电路文件过大，最多支持 " + LIMITS.fileBytes + " 字节");
+    }
+}
+
+// 导出和导入用同一个工作区文件上限，避免生成不能重新打开的备份
+function checkWorkspaceBackupSize(size) {
+    if (size > WORKSPACE_BACKUP_MAX_BYTES) {
+        const maximumMebibytes = WORKSPACE_BACKUP_MAX_BYTES / (1024 * 1024);
+        throw new Error("工作区备份最多支持 " + maximumMebibytes + " MiB");
+    }
+}
+
+// 先按工作区上限读取 JSON，再由导入入口按文件内容检查格式
+async function readExperimentFile(file) {
+    checkWorkspaceBackupSize(file.size);
+    const content = await file.text();
+    try {
+        return JSON.parse(content);
+    } catch (error) {
+        if (error instanceof SyntaxError) {
+            throw new Error("无法读取 JSON。请选用导出的电路 JSON 文件或整份实验备份");
+        }
+        throw error;
+    }
 }
 
 // 在桌面端打开浏览器入口，网页连接失败时保留当前桌面工作区
@@ -2112,11 +2146,11 @@ async function migrateBrowserWorkspace(event) {
         return;
     }
     try {
-        if (file.size > SHARED_WORKSPACE.maxBytes) {
-            throw new Error("工作区备份超出了共享存档的大小限制");
+        const parsed = await readExperimentFile(file);
+        if (!parsed || !Object.hasOwn(parsed, "projects")) {
+            throw new Error("迁入共享工作区需要整份实验备份。单份电路请用「导入电路」打开");
         }
-        const source = await file.text();
-        const candidate = validateWorkspace(JSON.parse(source));
+        const candidate = validateWorkspace(parsed);
         if (sharedRevision !== "" || pendingWrites > 0 || dirtyExperiments.size > 0) {
             throw new Error("当前已有共享存档或未保存改动，请用「导入电路」追加备份");
         }
@@ -2172,23 +2206,16 @@ async function importProject(event) {
         return;
     }
     try {
-        if (file.size > LIMITS.fileBytes) {
-            throw new Error("电路文件过大，最多支持 " + LIMITS.fileBytes + " 字节");
-        }
-        const content = await file.text();
-        const parsed = JSON.parse(content);
-        if (parsed.projects) {
+        const parsed = await readExperimentFile(file);
+        if (parsed && Object.hasOwn(parsed, "projects")) {
             await importWorkspaceBackup(parsed);
         } else {
+            checkCircuitFileSize(file.size);
             const candidate = restoreSavedProject(parsed);
             requestExperimentSwitch(openNewExperiment.bind(null, candidate));
         }
     } catch (error) {
-        let message = "电路文件无法解析，请检查 JSON 格式";
-        if (!(error instanceof SyntaxError)) {
-            message = error.message;
-        }
-        toast(message, "error");
+        toast(error.message, "error");
     }
     input.value = "";
 }

@@ -2,8 +2,8 @@ import { element, node, refreshIcons, svgElement, SVG_NAMESPACE } from "../ui/do
 import { copyStyledSvg, createExportPalette, encodeSvgImage } from "../ui/image-export.mjs";
 import { bindFileExport } from "../ui/export-dialog.mjs";
 import { refreshSelect } from "../ui/select-control.mjs";
-import { buildLogicDiagram } from "./logic-diagram.mjs";
-import { layoutLogicDiagram } from "./logic-diagram-layout.mjs";
+import { buildLogicDiagram, updateDiagramLevels } from "./logic-diagram.mjs";
+import { layoutLogicDiagram, leadEndX } from "./logic-diagram-layout.mjs";
 import { bindViewportPan } from "../ui/viewport-pan.mjs";
 import { bindViewportSelection } from "../ui/viewport-selection.mjs";
 import { pathIntersectsRectangle, segmentIntersectsRectangle } from "../ui/selection-geometry.mjs";
@@ -22,12 +22,13 @@ const DIAGRAM_PAN_OPTIONS = {
 const DIAGRAM_SELECTION_OPTIONS = { canStart: canSelectDiagramArea, onSelect: selectDiagramArea };
 // 布局期间暂停图纸操作，关闭按钮始终可用
 const DIAGRAM_CONTROLS = ["logic-export", "logic-show-power", "logic-fit", "logic-zoom-in", "logic-zoom-out", "logic-network"];
-// 引脚短线和反相圈使用图纸坐标，符号不再采用资料卡片的标题栏
-const SYMBOL_DRAW = { bubbleRadius: 3.5, junctionRadius: 4.5, numberOffset: 7, numberRise: 4, labelOffset: 9 };
+// 引脚名称、供电标签和分岔点的位置以图纸像素为单位
+const SYMBOL_DRAW = { junctionRadius: 4.5, labelOffset: 9, railOffset: 4 };
 let currentDiagram = null;
 let currentGraph = null;
 let currentProject = null;
 let currentResult = null;
+let renderedResult = null;
 let zoom = 1;
 let generation = 0;
 let diagramPan = null;
@@ -47,10 +48,15 @@ function terminalNetwork(terminal) {
 // 将网络编号与当前电平写入图形，键盘聚焦后也能查看端点列表
 function makeNetworkTarget(shape, network) {
     shape.dataset.net = network.id;
-    shape.dataset.level = String(network.level);
     shape.setAttribute("tabindex", "0");
     shape.setAttribute("role", "button");
     shape.setAttribute("aria-pressed", "false");
+    setNetworkLevel(shape, network);
+}
+
+// 更新可见线型和读屏提示，不改变节点位置或当前选择
+function setNetworkLevel(shape, network) {
+    shape.dataset.level = String(network.level);
     shape.setAttribute("aria-label", network.id + "，电平 " + network.level);
 }
 
@@ -78,20 +84,27 @@ function drawJunctions(svg) {
     const layer = svgElement(svg, "g", { class: "logic-junction-layer" });
     for (const edge of currentGraph.edges) {
         for (const point of edge.junctionPoints || []) {
-            const key = edge.netId + ":" + point.x + ":" + point.y;
-            if (drawn.has(key)) {
-                continue;
-            }
-            drawn.add(key);
-            svgElement(layer, "circle", {
-                cx: point.x,
-                cy: point.y,
-                r: SYMBOL_DRAW.junctionRadius,
-                class: "logic-junction",
-                "data-net": edge.netId
-            });
+            drawJunction(layer, drawn, edge.netId, point);
         }
     }
+    for (const item of currentGraph.children) {
+        if (item.junctionNet) {
+            drawJunction(layer, drawn, item.junctionNet, item);
+        }
+    }
+}
+
+// 同一网络在同一个坐标只画一个分岔点
+function drawJunction(layer, drawn, networkId, point) {
+    const key = networkId + ":" + point.x + ":" + point.y;
+    if (drawn.has(key)) {
+        return;
+    }
+    drawn.add(key);
+    svgElement(layer, "circle", {
+        cx: point.x, cy: point.y, r: SYMBOL_DRAW.junctionRadius,
+        class: "logic-junction", "data-net": networkId
+    });
 }
 
 // Array.find 的命名回调只比较网络编号，不修改模型
@@ -99,113 +112,81 @@ function findEdgeNetwork(id, network) {
     return network.id === id;
 }
 
-// 绘制物理脚名和电平，未接线引脚也保留可辨认的空心端点
+// 电源线收起时，在框外的短线上标出该端点实际连接的电源
+function drawRailLabel(group, network, horizontal, vertical, anchor) {
+    if (!network || network.rail === "" || network.rail === "+5V / GND" || element("logic-show-power").checked) {
+        return;
+    }
+    svgElement(group, "text", {
+        x: horizontal, y: vertical - SYMBOL_DRAW.railOffset,
+        "text-anchor": anchor, class: "logic-power-label"
+    }, network.rail);
+}
+
+// 框内只显示引脚名称，框外短线保留点击和键盘核对功能
 function drawPort(group, port, item) {
     const terminal = port.terminal;
-    const right = terminal.direction === "output";
-    const centerX = port.x + port.width / 2;
+    const right = terminal.direction !== "input";
+    const endX = leadEndX(port);
     const centerY = port.y + port.height / 2;
     const body = item.body;
     let boundary = body.x;
     let textX = boundary + SYMBOL_DRAW.labelOffset;
     let anchor = "start";
-    let numberX = centerX + SYMBOL_DRAW.numberOffset;
+    let railAnchor = "end";
     if (right) {
         boundary = body.x + body.width;
         textX = boundary - SYMBOL_DRAW.labelOffset;
         anchor = "end";
-        numberX = centerX - SYMBOL_DRAW.numberOffset;
+        railAnchor = "start";
     }
-    let label = terminal.name;
     const network = terminalNetwork(terminal);
-    if (network && network.rail !== "" && !element("logic-show-power").checked) {
-        label = label + " · " + network.rail;
-    }
-    const target = svgElement(group, "g", { class: "logic-pin" });
+    const target = svgElement(group, "g", { class: "logic-pin", "data-terminal": terminal.id });
     if (network) {
         makeNetworkTarget(target, network);
     }
-    let inverted = false;
-    if (right && item.block.inverted) {
-        inverted = true;
-    }
-    if (item.block.symbol === "" && /[′̅]/u.test(terminal.name)) {
-        inverted = true;
-    }
-    if (item.block.symbol === "BUF" && /[′̅]/u.test(terminal.name)) {
-        inverted = true;
-    }
-    let wireBoundary = boundary;
-    let bubbleX = boundary;
-    if (inverted) {
-        if (right) {
-            wireBoundary = boundary + SYMBOL_DRAW.bubbleRadius * 2;
-            bubbleX = boundary + SYMBOL_DRAW.bubbleRadius;
-        } else {
-            wireBoundary = boundary - SYMBOL_DRAW.bubbleRadius * 2;
-            bubbleX = boundary - SYMBOL_DRAW.bubbleRadius;
-        }
-    }
-    svgElement(target, "line", { x1: centerX, y1: centerY, x2: wireBoundary, y2: centerY, class: "logic-pin-lead" });
-    if (inverted) {
-        svgElement(target, "circle", { cx: bubbleX, cy: centerY, r: SYMBOL_DRAW.bubbleRadius, class: "logic-inversion" });
-    }
-    svgElement(target, "text", {
-        x: numberX,
-        y: centerY - SYMBOL_DRAW.numberRise,
-        "text-anchor": anchor,
-        class: "logic-pin-number"
-    }, String(terminal.pin));
-    if (item.block.symbol === "") {
-        svgElement(target, "text", { x: textX, y: centerY + 4, "text-anchor": anchor, class: "logic-pin-label" }, label);
-    } else if (network && network.rail !== "" && !element("logic-show-power").checked) {
-        svgElement(target, "text", {
-            x: numberX, y: centerY + 11, "text-anchor": anchor, class: "logic-power-label"
-        }, network.rail);
-    }
-    svgElement(target, "title", {}, terminal.label + " · " + terminal.level);
+    svgElement(target, "line", { x1: endX, y1: centerY, x2: boundary, y2: centerY, class: "logic-pin-lead" });
+    svgElement(target, "text", { x: textX, y: centerY + 4, "text-anchor": anchor, class: "logic-pin-label" }, terminal.name);
+    drawRailLabel(target, network, boundary, centerY, railAnchor);
+    svgElement(target, "title", {}, pinDescription(terminal));
 }
 
-// 将供电信息放在元件底部，默认不让长电源线覆盖信号数据流
-function drawPowerLabels(group, block, height) {
-    const parts = [];
-    for (const terminal of block.powerPins) {
-        const network = terminalNetwork(terminal);
-        let text = terminal.pin + " " + terminal.name + ":Z";
-        if (network) {
-            text = terminal.pin + " " + terminal.name + ":" + network.id;
-        }
-        parts.push(text);
-    }
-    svgElement(group, "text", { x: 12, y: height - 12, class: "logic-power-label" }, parts.join(" · "));
+// 鼠标提示保留物理脚号和仿真电平，图纸上只显示引脚名称
+function pinDescription(terminal) {
+    return terminal.label + " · " + terminal.level;
 }
 
-// 功能块保留芯片编号和物理脚号，门电路使用矩形 IEC 符号
+// 绘制板载端口，输入与输出沿图纸两侧排列
+function drawBoardNode(group, item) {
+    const port = item.boardPort;
+    const terminal = item.ports[0];
+    const network = terminalNetwork(port.terminal);
+    let labelX = 0;
+    let wireEnd = item.width - 24;
+    let railAnchor = "end";
+    if (port.terminal.direction !== "output") {
+        labelX = 20;
+        wireEnd = 16;
+        railAnchor = "start";
+    }
+    svgElement(group, "text", { x: labelX, y: 18, class: "logic-component-title" }, port.title);
+    svgElement(group, "text", { x: labelX, y: 34, class: "logic-level-text" }, String(port.terminal.level));
+    const endX = leadEndX(terminal);
+    const centerY = terminal.y + terminal.height / 2;
+    svgElement(group, "line", { x1: endX, y1: centerY, x2: wireEnd, y2: centerY, class: "logic-pin-lead" });
+    drawRailLabel(group, network, endX, centerY, railAnchor);
+    if (network) {
+        makeNetworkTarget(group, network);
+    }
+    group.dataset.terminal = port.terminal.id;
+}
+
+// 每片芯片只画一个框，编号和型号放在框外
 function drawNode(svg, item) {
     const group = svgElement(svg, "g", { transform: "translate(" + item.x + " " + item.y + ")", class: "logic-component" });
     group.dataset.component = item.id;
     if (item.boardPort) {
-        const port = item.boardPort;
-        const network = terminalNetwork(port.terminal);
-        const terminal = item.ports[0];
-        let labelX = 0;
-        let wireEnd = item.width - 24;
-        if (port.terminal.direction !== "output") {
-            labelX = 20;
-            wireEnd = 16;
-        }
-        svgElement(group, "text", { x: labelX, y: 18, class: "logic-component-title" }, port.title);
-        svgElement(group, "text", { x: labelX, y: 34, class: "logic-level-text" }, String(port.terminal.level));
-        svgElement(group, "line", {
-            x1: terminal.x + terminal.width / 2,
-            y1: terminal.y + terminal.height / 2,
-            x2: wireEnd,
-            y2: terminal.y + terminal.height / 2,
-            class: "logic-pin-lead"
-        });
-        if (network) {
-            makeNetworkTarget(group, network);
-        }
+        drawBoardNode(group, item);
         return;
     }
     const block = item.block;
@@ -214,28 +195,12 @@ function drawNode(svg, item) {
         x: body.x, y: body.y, width: body.width, height: body.height, class: "logic-component-body"
     });
     svgElement(group, "text", {
-        x: item.width / 2, y: 15, "text-anchor": "middle", class: "logic-component-title"
+        x: item.width / 2, y: 16, "text-anchor": "middle", class: "logic-component-title"
     }, block.title);
-    if (block.symbol !== "") {
-        svgElement(group, "text", {
-            x: item.width / 2, y: body.y + body.height / 2 + 6, "text-anchor": "middle", class: "logic-gate-symbol"
-        }, block.symbol);
-        svgElement(group, "text", {
-            x: item.width / 2, y: item.height - 7, "text-anchor": "middle", class: "logic-component-subtitle"
-        }, block.subtitle);
-    } else {
-        drawPowerLabels(group, block, item.height);
-        if (block.functionSymbol) {
-            svgElement(group, "text", {
-                x: item.width / 2, y: body.y + body.height / 2 + 5,
-                "text-anchor": "middle", class: "logic-function-symbol"
-            }, block.functionSymbol);
-        }
-    }
     for (const port of item.ports) {
         drawPort(group, port, item);
     }
-    svgElement(group, "title", {}, block.title + " · " + block.subtitle);
+    svgElement(group, "title", {}, block.title);
 }
 
 // 把布局结果转换为图纸，图形和网络核对信息均来自同一份快照
@@ -252,7 +217,9 @@ function drawGraph() {
     }
     drawJunctions(svg);
     for (const item of currentGraph.children) {
-        drawNode(svg, item);
+        if (!item.junctionNet) {
+            drawNode(svg, item);
+        }
     }
     if (currentGraph.children.length === 0) {
         svgElement(svg, "text", { x: 24, y: 60, class: "logic-component-title" }, "当前实验没有芯片或连线");
@@ -302,9 +269,12 @@ async function generateDiagram() {
         }
         currentDiagram = diagram;
         currentGraph = graph;
+        updateDiagramLevels(diagram, currentResult);
+        renderedResult = currentResult;
         drawGraph();
+        refreshVisibleLevels();
         element("logic-diagram-summary").textContent = currentProject.chips.length + " 片芯片 · " +
-            diagram.blocks.length + " 个逻辑元件 · " + diagram.nets.length + " 组网络";
+            diagram.nets.length + " 组网络";
         for (const id of DIAGRAM_CONTROLS) {
             element(id).disabled = false;
         }
@@ -328,6 +298,51 @@ export function openLogicDiagram(project, result) {
     currentResult = result;
     element("logic-diagram-dialog").showModal();
     generateDiagram();
+}
+
+// 窗口打开时同步最新仿真，只有接线变化才重新排布图纸
+export function refreshLogicDiagram(project, result) {
+    if (!element("logic-diagram-dialog").open) {
+        return;
+    }
+    const previous = currentResult;
+    currentProject = project;
+    currentResult = result;
+    if (!previous || previous.signature !== result.signature) {
+        generateDiagram();
+        return;
+    }
+    if (!currentGraph || renderedResult === result) {
+        return;
+    }
+    updateDiagramLevels(currentDiagram, result);
+    renderedResult = result;
+    refreshVisibleLevels();
+}
+
+// 同步线路、板载端口、引脚提示和当前选中的网络列表
+function refreshVisibleLevels() {
+    const networks = new Map();
+    for (const network of currentDiagram.nets) {
+        networks.set(network.id, network);
+    }
+    const svg = element("logic-diagram");
+    const targets = svg.querySelectorAll('[data-net][role="button"]');
+    for (const target of targets) {
+        const network = networks.get(target.dataset.net);
+        setNetworkLevel(target, network);
+        const text = target.querySelector(".logic-level-text");
+        if (text) {
+            text.textContent = String(network.level);
+        }
+    }
+    for (const pin of svg.querySelectorAll(".logic-pin")) {
+        const terminal = currentDiagram.terminals.get(pin.dataset.terminal);
+        pin.querySelector("title").textContent = pinDescription(terminal);
+    }
+    if (selectedNetworks.size > 0) {
+        renderNetworkMembers();
+    }
 }
 
 // 关闭窗口后作废尚未返回的布局结果
@@ -437,6 +452,11 @@ function renderNetworkSelection() {
             shape.setAttribute("aria-pressed", String(selected));
         }
     }
+    renderNetworkMembers();
+}
+
+// 显示选中网络的当前电平及全部端点，保留菜单和画布焦点
+function renderNetworkMembers() {
     const members = element("logic-network-members");
     members.replaceChildren();
     for (const network of currentDiagram.nets) {

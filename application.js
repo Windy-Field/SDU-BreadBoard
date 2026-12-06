@@ -1779,7 +1779,6 @@
       inputs: [1, 2, 4, 6, 8, 11, 13, 15, 17, 19],
       outputs: [18, 16, 14, 12, 9, 7, 5, 3],
       kind: "tristate",
-      diagramSymbol: "BUF",
       gates: [[1, 2, 18], [1, 4, 16], [1, 6, 14], [1, 8, 12], [19, 11, 9], [19, 13, 7], [19, 15, 5], [19, 17, 3]]
     },
     "74LS03": {
@@ -10538,7 +10537,7 @@ K\u3001L\u3001P \u4FE1\u53F7\u76F4\u63A5\u8FDE\u5230\u4E86\u5BF9\u5E94\u7684\u97
     bends: 24,
     // 每根导线的转折点数量上限
     fileBytes: 2e6,
-    // 导入文件字节数上限
+    // 单份电路文件的字节数上限
     nameLength: 80
     // 实验名称字符数上限
   };
@@ -15686,6 +15685,7 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     refreshInterval: 1500,
     timeout: 4e3
   };
+  var WORKSPACE_BACKUP_MAX_BYTES = 16 * 1024 * 1024;
   var SHARED_WEB_ORIGIN = "http://" + SHARED_WORKSPACE.host + ":" + SHARED_WORKSPACE.port;
 
   // src/storage/shared-workspace.mjs
@@ -15887,24 +15887,7 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
   }
 
   // src/diagram/logic-diagram.mjs
-  var GATE_SYMBOLS = { xor: "=1", and: "&", or: "\u22651", nand: "&", not: "1" };
-  var FUNCTION_SYMBOLS = {
-    "6116": "RAM 2K\xD78",
-    "74LS273": "REG",
-    "74LS283": "\u03A3",
-    "74LS138": "DEC",
-    "74LS139": "DEC",
-    "74LS151": "MUX",
-    "74LS153": "MUX",
-    "74LS85": "COMP",
-    "74LS48": "BCD",
-    "74LS74": "D",
-    "74LS112": "JK",
-    "CD4027": "JK",
-    "74LS160": "CTR",
-    "74LS161": "CTR",
-    "74LS194": "SRG"
-  };
+  var PIN_NAMES = new Intl.Collator("en", { numeric: true });
   function addTerminal(context, endpoint, label2, direction, owner, pin) {
     const root = nodeFor(context.topology, endpoint);
     if (!context.networks.has(root)) {
@@ -15972,73 +15955,22 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     }
     return pins;
   }
-  function gateTerminals(pins, gate) {
-    const terminals = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const pin of gate) {
-      if (seen.has(pin)) {
-        continue;
-      }
-      seen.add(pin);
-      for (const terminal of pins) {
-        if (terminal.pin === pin) {
-          terminals.push(terminal);
-        }
-      }
-    }
-    return terminals;
-  }
-  function collectChipBlocks(context, chip) {
+  function collectChipBlock(context, chip) {
     const model = CHIP_MODELS[chip.model];
-    const pins = collectChipPins(context, chip);
-    const powerPins = [];
-    const signalPins = [];
-    for (const terminal of pins) {
-      if (terminal.power) {
-        powerPins.push(terminal);
-      } else {
-        signalPins.push(terminal);
-      }
+    const terminals = collectChipPins(context, chip);
+    terminals.sort(comparePinNames);
+    context.blocks.push({
+      id: chip.id,
+      title: chip.id + "  " + chip.model,
+      terminals,
+      storesState: Boolean(model.sequential || model.controls || model.memory)
+    });
+  }
+  function comparePinNames(first, last) {
+    if (first.power !== last.power) {
+      return Number(first.power) - Number(last.power);
     }
-    if (model.gates && !model.diagramSymbol) {
-      let symbol = GATE_SYMBOLS[model.operation];
-      if (!symbol) {
-        symbol = "&";
-      }
-      if (model.kind === "tristate") {
-        symbol = "BUF";
-      }
-      for (let index = 0; index < model.gates.length; index = index + 1) {
-        const gate = model.gates[index];
-        const inverted = model.operation === "nand" || model.operation === "not" || model.kind === "open-collector" || model.kind === "nand4" || model.kind === "cmos-nand";
-        context.blocks.push({
-          id: chip.id + "-gate-" + (index + 1),
-          chipId: chip.id,
-          title: chip.id + "." + (index + 1),
-          subtitle: chip.model,
-          symbol,
-          inverted,
-          terminals: gateTerminals(pins, gate),
-          powerPins
-        });
-      }
-    } else {
-      let functionSymbol = FUNCTION_SYMBOLS[chip.model];
-      if (model.diagramSymbol) {
-        functionSymbol = model.diagramSymbol;
-      }
-      context.blocks.push({
-        id: chip.id,
-        chipId: chip.id,
-        title: chip.id + " \xB7 " + chip.model,
-        subtitle: model.title,
-        symbol: "",
-        functionSymbol,
-        inverted: false,
-        terminals: signalPins,
-        powerPins
-      });
-    }
+    return PIN_NAMES.compare(first.name, last.name);
   }
   function collectNetworks(context, project) {
     for (const wire of project.wires) {
@@ -16095,7 +16027,7 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     };
     collectBoardPorts(context);
     for (const chip of project.chips) {
-      collectChipBlocks(context, chip);
+      collectChipBlock(context, chip);
     }
     const nets = collectNetworks(context, project);
     const floatingInputs2 = [];
@@ -16104,32 +16036,45 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
         floatingInputs2.push(terminal);
       }
     }
-    return { nets, blocks: context.blocks, boardPorts: context.boardPorts, floatingInputs: floatingInputs2 };
+    return { nets, blocks: context.blocks, boardPorts: context.boardPorts, terminals: context.terminals, floatingInputs: floatingInputs2 };
+  }
+  function updateDiagramLevels(diagram, result) {
+    const topology = structuredClone(result.topology);
+    const snapshot = { topology, values: result.values };
+    for (const terminal of diagram.terminals.values()) {
+      terminal.level = readEndpoint(snapshot, terminal.endpoint);
+    }
+    for (const network of diagram.nets) {
+      network.level = network.members[0].level;
+    }
   }
 
   // src/diagram/logic-diagram-layout.mjs
   var LAYOUT_SCRIPT = "vendor/elk.bundled.js";
   var LOGIC_LAYOUT = {
-    blockWidth: 248,
-    gateWidth: 108,
-    top: 26,
-    row: 22,
+    blockWidth: 155,
+    pinCharacterWidth: 8,
+    pinLabelGap: 28,
+    top: 28,
+    row: 23,
     pinPadding: 14,
     lead: 24,
     minimumBodyHeight: 42,
-    bottom: 22,
+    bottom: 10,
     portSize: 4
   };
   var LAYOUT_OPTIONS = {
     "elk.algorithm": "layered",
     "elk.direction": "RIGHT",
     "elk.edgeRouting": "ORTHOGONAL",
+    "elk.separateConnectedComponents": "false",
     "elk.padding": "[top=38,left=38,bottom=38,right=38]",
     "elk.spacing.nodeNode": "48",
     "elk.layered.spacing.nodeNodeBetweenLayers": "100",
     "elk.layered.spacing.edgeNodeBetweenLayers": "32",
     "elk.spacing.edgeEdge": "16",
     "elk.layered.mergeEdges": "true",
+    "elk.layered.feedbackEdges": "true",
     "elk.layered.nodePlacement.favorStraightEdges": "true",
     "elk.layered.unnecessaryBendpoints": "false",
     "elk.randomSeed": "1"
@@ -16152,8 +16097,10 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
   }
   function layoutPort(terminal, width, vertical, output) {
     let horizontal = -LOGIC_LAYOUT.portSize / 2;
+    let side = "WEST";
     if (output) {
       horizontal = width - LOGIC_LAYOUT.portSize / 2;
+      side = "EAST";
     }
     return {
       id: terminal.id,
@@ -16161,30 +16108,40 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
       height: LOGIC_LAYOUT.portSize,
       x: horizontal,
       y: vertical - LOGIC_LAYOUT.portSize / 2,
-      terminal
+      terminal,
+      layoutOptions: { "elk.port.side": side }
     };
   }
-  function blockNode(block) {
-    let width = LOGIC_LAYOUT.blockWidth;
-    if (block.symbol !== "") {
-      width = LOGIC_LAYOUT.gateWidth;
+  function leadEndX(port) {
+    if (port.layoutOptions["elk.port.side"] === "EAST") {
+      return port.x + port.width;
     }
+    return port.x;
+  }
+  function blockNode(block) {
     const ports = [];
     let inputs = 0;
     let outputs = 0;
+    let longestInput = 0;
+    let longestOutput = 0;
     for (const terminal of block.terminals) {
-      if (terminal.direction === "output") {
+      if (terminal.direction !== "input") {
         outputs = outputs + 1;
+        longestOutput = Math.max(longestOutput, terminal.name.length);
       } else {
         inputs = inputs + 1;
+        longestInput = Math.max(longestInput, terminal.name.length);
       }
     }
+    const labelsWidth = (longestInput + longestOutput) * LOGIC_LAYOUT.pinCharacterWidth;
+    const bodyWidth = labelsWidth + LOGIC_LAYOUT.pinLabelGap;
+    const width = Math.max(LOGIC_LAYOUT.blockWidth, bodyWidth + LOGIC_LAYOUT.lead * 2);
     const rows = Math.max(inputs, outputs);
     const bodyHeight = Math.max(LOGIC_LAYOUT.minimumBodyHeight, (rows - 1) * LOGIC_LAYOUT.row + LOGIC_LAYOUT.pinPadding * 2);
     let inputIndex = 0;
     let outputIndex = 0;
     for (const terminal of block.terminals) {
-      const output = terminal.direction === "output";
+      const output = terminal.direction !== "input";
       let index = inputIndex;
       let count = inputs;
       if (output) {
@@ -16196,7 +16153,7 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
       }
       let vertical = LOGIC_LAYOUT.top + bodyHeight / 2;
       if (count > 1) {
-        vertical = LOGIC_LAYOUT.top + LOGIC_LAYOUT.pinPadding + index * (bodyHeight - LOGIC_LAYOUT.pinPadding * 2) / (count - 1);
+        vertical = LOGIC_LAYOUT.top + LOGIC_LAYOUT.pinPadding + index * LOGIC_LAYOUT.row;
       }
       ports.push(layoutPort(terminal, width, Math.round(vertical), output));
     }
@@ -16214,22 +16171,20 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
   function boardNode(port) {
     const output = port.terminal.direction === "output";
     const width = 98;
-    let horizontal = 0;
-    let layer = "LAST";
+    let layer = "LAST_SEPARATE";
     if (output) {
-      horizontal = width;
-      layer = "FIRST";
+      layer = "FIRST_SEPARATE";
     }
     return {
       id: "board-" + port.id,
       width,
       height: 44,
       boardPort: port,
-      ports: [{ id: port.terminal.id, width: 4, height: 4, x: horizontal - 2, y: 20, terminal: port.terminal }],
+      ports: [layoutPort(port.terminal, width, 22, output)],
       layoutOptions: { "elk.portConstraints": "FIXED_POS", "elk.layered.layering.layerConstraint": layer }
     };
   }
-  function addNetworkEdges(graph, network, visible) {
+  function addNetworkEdges(graph, network, visible, statefulChips) {
     const members = [];
     const drivers = [];
     for (const terminal of network.members) {
@@ -16246,16 +16201,33 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     let source = members[0];
     if (drivers.length > 0) {
       source = drivers[0];
+      for (const driver of drivers) {
+        if (driver.pin === 0) {
+          source = driver;
+          break;
+        }
+      }
+    }
+    let sourceId = source.id;
+    if (source.pin === 0 && source.owner.startsWith("L")) {
+      const junctionId = network.id + "-junction";
+      graph.children.push({ id: junctionId, width: 0, height: 0, junctionNet: network.id, ports: [] });
+      sourceId = junctionId;
     }
     for (const terminal of members) {
-      if (terminal.id === source.id) {
+      if (terminal.id === sourceId) {
         continue;
+      }
+      let priority = "1";
+      if (statefulChips.has(source.owner) || network.rail !== "") {
+        priority = "0";
       }
       graph.edges.push({
         id: network.id + "-" + graph.edges.length,
-        sources: [source.id],
+        sources: [sourceId],
         targets: [terminal.id],
-        netId: network.id
+        netId: network.id,
+        layoutOptions: { "elk.layered.priority.direction": priority }
       });
     }
   }
@@ -16267,34 +16239,24 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     const graph = { id: "logic", layoutOptions: LAYOUT_OPTIONS, children: [], edges: [] };
     const visible = /* @__PURE__ */ new Set();
     const boardOwners = /* @__PURE__ */ new Set();
+    const statefulChips = /* @__PURE__ */ new Set();
     for (const port of diagram.boardPorts) {
       boardOwners.add(port.id);
     }
     for (const block of diagram.blocks) {
+      if (block.storesState) {
+        statefulChips.add(block.id);
+      }
       const node2 = blockNode(block);
       graph.children.push(node2);
       for (const port of node2.ports) {
         visible.add(port.id);
       }
-      if (showPower && !visible.has(block.powerPins[0].id)) {
-        const powerBlock = {
-          id: block.chipId + "-power",
-          title: block.chipId + " \u4F9B\u7535",
-          subtitle: "\u7535\u6E90\u5F15\u811A",
-          symbol: "",
-          terminals: block.powerPins,
-          powerPins: []
-        };
-        const powerNode = blockNode(powerBlock);
-        graph.children.push(powerNode);
-        for (const port of powerNode.ports) {
-          visible.add(port.id);
-        }
-      }
     }
     for (const port of diagram.boardPorts) {
       const network = byRoot.get(port.terminal.root);
-      if (!network || !showPower && network.rail !== "") {
+      const railPort = port.id === "VCC" || port.id === "GND";
+      if (!network || !showPower && railPort && network.rail !== "+5V / GND") {
         continue;
       }
       const node2 = boardNode(port);
@@ -16309,8 +16271,8 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
           visible.add(terminal.id);
         }
       }
-      if (showPower || network.rail === "") {
-        addNetworkEdges(graph, network, visible);
+      if (showPower || network.rail === "" || network.rail === "+5V / GND") {
+        addNetworkEdges(graph, network, visible, statefulChips);
       }
     }
     return graph;
@@ -16628,11 +16590,12 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
   };
   var DIAGRAM_SELECTION_OPTIONS = { canStart: canSelectDiagramArea, onSelect: selectDiagramArea };
   var DIAGRAM_CONTROLS = ["logic-export", "logic-show-power", "logic-fit", "logic-zoom-in", "logic-zoom-out", "logic-network"];
-  var SYMBOL_DRAW = { bubbleRadius: 3.5, junctionRadius: 4.5, numberOffset: 7, numberRise: 4, labelOffset: 9 };
+  var SYMBOL_DRAW = { junctionRadius: 4.5, labelOffset: 9, railOffset: 4 };
   var currentDiagram = null;
   var currentGraph = null;
   var currentProject = null;
   var currentResult = null;
+  var renderedResult = null;
   var zoom = 1;
   var generation = 0;
   var diagramPan = null;
@@ -16648,10 +16611,13 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
   }
   function makeNetworkTarget(shape, network) {
     shape.dataset.net = network.id;
-    shape.dataset.level = String(network.level);
     shape.setAttribute("tabindex", "0");
     shape.setAttribute("role", "button");
     shape.setAttribute("aria-pressed", "false");
+    setNetworkLevel(shape, network);
+  }
+  function setNetworkLevel(shape, network) {
+    shape.dataset.level = String(network.level);
     shape.setAttribute("aria-label", network.id + "\uFF0C\u7535\u5E73 " + network.level);
   }
   function drawEdge(svg2, edge) {
@@ -16675,129 +16641,100 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     const layer = svgElement(svg2, "g", { class: "logic-junction-layer" });
     for (const edge of currentGraph.edges) {
       for (const point of edge.junctionPoints || []) {
-        const key = edge.netId + ":" + point.x + ":" + point.y;
-        if (drawn.has(key)) {
-          continue;
-        }
-        drawn.add(key);
-        svgElement(layer, "circle", {
-          cx: point.x,
-          cy: point.y,
-          r: SYMBOL_DRAW.junctionRadius,
-          class: "logic-junction",
-          "data-net": edge.netId
-        });
+        drawJunction(layer, drawn, edge.netId, point);
       }
     }
+    for (const item of currentGraph.children) {
+      if (item.junctionNet) {
+        drawJunction(layer, drawn, item.junctionNet, item);
+      }
+    }
+  }
+  function drawJunction(layer, drawn, networkId, point) {
+    const key = networkId + ":" + point.x + ":" + point.y;
+    if (drawn.has(key)) {
+      return;
+    }
+    drawn.add(key);
+    svgElement(layer, "circle", {
+      cx: point.x,
+      cy: point.y,
+      r: SYMBOL_DRAW.junctionRadius,
+      class: "logic-junction",
+      "data-net": networkId
+    });
   }
   function findEdgeNetwork(id, network) {
     return network.id === id;
   }
+  function drawRailLabel(group, network, horizontal, vertical, anchor2) {
+    if (!network || network.rail === "" || network.rail === "+5V / GND" || element("logic-show-power").checked) {
+      return;
+    }
+    svgElement(group, "text", {
+      x: horizontal,
+      y: vertical - SYMBOL_DRAW.railOffset,
+      "text-anchor": anchor2,
+      class: "logic-power-label"
+    }, network.rail);
+  }
   function drawPort(group, port, item) {
     const terminal = port.terminal;
-    const right = terminal.direction === "output";
-    const centerX = port.x + port.width / 2;
+    const right = terminal.direction !== "input";
+    const endX = leadEndX(port);
     const centerY = port.y + port.height / 2;
     const body = item.body;
     let boundary = body.x;
     let textX = boundary + SYMBOL_DRAW.labelOffset;
     let anchor2 = "start";
-    let numberX = centerX + SYMBOL_DRAW.numberOffset;
+    let railAnchor = "end";
     if (right) {
       boundary = body.x + body.width;
       textX = boundary - SYMBOL_DRAW.labelOffset;
       anchor2 = "end";
-      numberX = centerX - SYMBOL_DRAW.numberOffset;
+      railAnchor = "start";
     }
-    let label2 = terminal.name;
     const network = terminalNetwork(terminal);
-    if (network && network.rail !== "" && !element("logic-show-power").checked) {
-      label2 = label2 + " \xB7 " + network.rail;
-    }
-    const target = svgElement(group, "g", { class: "logic-pin" });
+    const target = svgElement(group, "g", { class: "logic-pin", "data-terminal": terminal.id });
     if (network) {
       makeNetworkTarget(target, network);
     }
-    let inverted = false;
-    if (right && item.block.inverted) {
-      inverted = true;
-    }
-    if (item.block.symbol === "" && /[′̅]/u.test(terminal.name)) {
-      inverted = true;
-    }
-    if (item.block.symbol === "BUF" && /[′̅]/u.test(terminal.name)) {
-      inverted = true;
-    }
-    let wireBoundary = boundary;
-    let bubbleX = boundary;
-    if (inverted) {
-      if (right) {
-        wireBoundary = boundary + SYMBOL_DRAW.bubbleRadius * 2;
-        bubbleX = boundary + SYMBOL_DRAW.bubbleRadius;
-      } else {
-        wireBoundary = boundary - SYMBOL_DRAW.bubbleRadius * 2;
-        bubbleX = boundary - SYMBOL_DRAW.bubbleRadius;
-      }
-    }
-    svgElement(target, "line", { x1: centerX, y1: centerY, x2: wireBoundary, y2: centerY, class: "logic-pin-lead" });
-    if (inverted) {
-      svgElement(target, "circle", { cx: bubbleX, cy: centerY, r: SYMBOL_DRAW.bubbleRadius, class: "logic-inversion" });
-    }
-    svgElement(target, "text", {
-      x: numberX,
-      y: centerY - SYMBOL_DRAW.numberRise,
-      "text-anchor": anchor2,
-      class: "logic-pin-number"
-    }, String(terminal.pin));
-    if (item.block.symbol === "") {
-      svgElement(target, "text", { x: textX, y: centerY + 4, "text-anchor": anchor2, class: "logic-pin-label" }, label2);
-    } else if (network && network.rail !== "" && !element("logic-show-power").checked) {
-      svgElement(target, "text", {
-        x: numberX,
-        y: centerY + 11,
-        "text-anchor": anchor2,
-        class: "logic-power-label"
-      }, network.rail);
-    }
-    svgElement(target, "title", {}, terminal.label + " \xB7 " + terminal.level);
+    svgElement(target, "line", { x1: endX, y1: centerY, x2: boundary, y2: centerY, class: "logic-pin-lead" });
+    svgElement(target, "text", { x: textX, y: centerY + 4, "text-anchor": anchor2, class: "logic-pin-label" }, terminal.name);
+    drawRailLabel(target, network, boundary, centerY, railAnchor);
+    svgElement(target, "title", {}, pinDescription2(terminal));
   }
-  function drawPowerLabels(group, block, height) {
-    const parts = [];
-    for (const terminal of block.powerPins) {
-      const network = terminalNetwork(terminal);
-      let text2 = terminal.pin + " " + terminal.name + ":Z";
-      if (network) {
-        text2 = terminal.pin + " " + terminal.name + ":" + network.id;
-      }
-      parts.push(text2);
+  function pinDescription2(terminal) {
+    return terminal.label + " \xB7 " + terminal.level;
+  }
+  function drawBoardNode(group, item) {
+    const port = item.boardPort;
+    const terminal = item.ports[0];
+    const network = terminalNetwork(port.terminal);
+    let labelX = 0;
+    let wireEnd = item.width - 24;
+    let railAnchor = "end";
+    if (port.terminal.direction !== "output") {
+      labelX = 20;
+      wireEnd = 16;
+      railAnchor = "start";
     }
-    svgElement(group, "text", { x: 12, y: height - 12, class: "logic-power-label" }, parts.join(" \xB7 "));
+    svgElement(group, "text", { x: labelX, y: 18, class: "logic-component-title" }, port.title);
+    svgElement(group, "text", { x: labelX, y: 34, class: "logic-level-text" }, String(port.terminal.level));
+    const endX = leadEndX(terminal);
+    const centerY = terminal.y + terminal.height / 2;
+    svgElement(group, "line", { x1: endX, y1: centerY, x2: wireEnd, y2: centerY, class: "logic-pin-lead" });
+    drawRailLabel(group, network, endX, centerY, railAnchor);
+    if (network) {
+      makeNetworkTarget(group, network);
+    }
+    group.dataset.terminal = port.terminal.id;
   }
   function drawNode(svg2, item) {
     const group = svgElement(svg2, "g", { transform: "translate(" + item.x + " " + item.y + ")", class: "logic-component" });
     group.dataset.component = item.id;
     if (item.boardPort) {
-      const port = item.boardPort;
-      const network = terminalNetwork(port.terminal);
-      const terminal = item.ports[0];
-      let labelX = 0;
-      let wireEnd = item.width - 24;
-      if (port.terminal.direction !== "output") {
-        labelX = 20;
-        wireEnd = 16;
-      }
-      svgElement(group, "text", { x: labelX, y: 18, class: "logic-component-title" }, port.title);
-      svgElement(group, "text", { x: labelX, y: 34, class: "logic-level-text" }, String(port.terminal.level));
-      svgElement(group, "line", {
-        x1: terminal.x + terminal.width / 2,
-        y1: terminal.y + terminal.height / 2,
-        x2: wireEnd,
-        y2: terminal.y + terminal.height / 2,
-        class: "logic-pin-lead"
-      });
-      if (network) {
-        makeNetworkTarget(group, network);
-      }
+      drawBoardNode(group, item);
       return;
     }
     const block = item.block;
@@ -16811,38 +16748,14 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     });
     svgElement(group, "text", {
       x: item.width / 2,
-      y: 15,
+      y: 16,
       "text-anchor": "middle",
       class: "logic-component-title"
     }, block.title);
-    if (block.symbol !== "") {
-      svgElement(group, "text", {
-        x: item.width / 2,
-        y: body.y + body.height / 2 + 6,
-        "text-anchor": "middle",
-        class: "logic-gate-symbol"
-      }, block.symbol);
-      svgElement(group, "text", {
-        x: item.width / 2,
-        y: item.height - 7,
-        "text-anchor": "middle",
-        class: "logic-component-subtitle"
-      }, block.subtitle);
-    } else {
-      drawPowerLabels(group, block, item.height);
-      if (block.functionSymbol) {
-        svgElement(group, "text", {
-          x: item.width / 2,
-          y: body.y + body.height / 2 + 5,
-          "text-anchor": "middle",
-          class: "logic-function-symbol"
-        }, block.functionSymbol);
-      }
-    }
     for (const port of item.ports) {
       drawPort(group, port, item);
     }
-    svgElement(group, "title", {}, block.title + " \xB7 " + block.subtitle);
+    svgElement(group, "title", {}, block.title);
   }
   function drawGraph() {
     selectedNetworks.clear();
@@ -16857,7 +16770,9 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     }
     drawJunctions(svg2);
     for (const item of currentGraph.children) {
-      drawNode(svg2, item);
+      if (!item.junctionNet) {
+        drawNode(svg2, item);
+      }
     }
     if (currentGraph.children.length === 0) {
       svgElement(svg2, "text", { x: 24, y: 60, class: "logic-component-title" }, "\u5F53\u524D\u5B9E\u9A8C\u6CA1\u6709\u82AF\u7247\u6216\u8FDE\u7EBF");
@@ -16904,8 +16819,11 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
       }
       currentDiagram = diagram;
       currentGraph = graph;
+      updateDiagramLevels(diagram, currentResult);
+      renderedResult = currentResult;
       drawGraph();
-      element("logic-diagram-summary").textContent = currentProject.chips.length + " \u7247\u82AF\u7247 \xB7 " + diagram.blocks.length + " \u4E2A\u903B\u8F91\u5143\u4EF6 \xB7 " + diagram.nets.length + " \u7EC4\u7F51\u7EDC";
+      refreshVisibleLevels();
+      element("logic-diagram-summary").textContent = currentProject.chips.length + " \u7247\u82AF\u7247 \xB7 " + diagram.nets.length + " \u7EC4\u7F51\u7EDC";
       for (const id of DIAGRAM_CONTROLS) {
         element(id).disabled = false;
       }
@@ -16927,6 +16845,47 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
     currentResult = result;
     element("logic-diagram-dialog").showModal();
     generateDiagram();
+  }
+  function refreshLogicDiagram(project, result) {
+    if (!element("logic-diagram-dialog").open) {
+      return;
+    }
+    const previous = currentResult;
+    currentProject = project;
+    currentResult = result;
+    if (!previous || previous.signature !== result.signature) {
+      generateDiagram();
+      return;
+    }
+    if (!currentGraph || renderedResult === result) {
+      return;
+    }
+    updateDiagramLevels(currentDiagram, result);
+    renderedResult = result;
+    refreshVisibleLevels();
+  }
+  function refreshVisibleLevels() {
+    const networks = /* @__PURE__ */ new Map();
+    for (const network of currentDiagram.nets) {
+      networks.set(network.id, network);
+    }
+    const svg2 = element("logic-diagram");
+    const targets = svg2.querySelectorAll('[data-net][role="button"]');
+    for (const target of targets) {
+      const network = networks.get(target.dataset.net);
+      setNetworkLevel(target, network);
+      const text2 = target.querySelector(".logic-level-text");
+      if (text2) {
+        text2.textContent = String(network.level);
+      }
+    }
+    for (const pin of svg2.querySelectorAll(".logic-pin")) {
+      const terminal = currentDiagram.terminals.get(pin.dataset.terminal);
+      pin.querySelector("title").textContent = pinDescription2(terminal);
+    }
+    if (selectedNetworks.size > 0) {
+      renderNetworkMembers();
+    }
   }
   function closeLogicDiagram() {
     generation = generation + 1;
@@ -17015,6 +16974,9 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
         shape.setAttribute("aria-pressed", String(selected));
       }
     }
+    renderNetworkMembers();
+  }
+  function renderNetworkMembers() {
     const members = element("logic-network-members");
     members.replaceChildren();
     for (const network of currentDiagram.nets) {
@@ -17641,6 +17603,7 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
   function calculate(notify, action = "\u4EFF\u771F\u66F4\u65B0") {
     const previousResult = state.result;
     state.result = simulate(state.project, state.runtime);
+    refreshLogicDiagram(state.project, state.result);
     if (previousResult && previousResult.signature !== state.result.signature) {
       resetTimingCircuit(state.timing, state.project, "\u63A5\u7EBF\u6216\u5668\u4EF6\u5DF2\u66F4\u6539\uFF0C\u539F\u8BB0\u5F55\u5DF2\u6E05\u9664");
     } else {
@@ -18911,11 +18874,38 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
       return createBoardImage(format);
     }
     const content = JSON.stringify(state.project, null, PROJECT_JSON_INDENT);
-    return new Blob([content], { type: "application/json" });
+    const file = new Blob([content], { type: "application/json" });
+    checkCircuitFileSize(file.size);
+    return file;
   }
   function createWorkspaceFile() {
     const content = JSON.stringify(savedExperiments, null, PROJECT_JSON_INDENT);
-    return new Blob([content], { type: "application/json" });
+    const file = new Blob([content], { type: "application/json" });
+    checkWorkspaceBackupSize(file.size);
+    return file;
+  }
+  function checkCircuitFileSize(size) {
+    if (size > LIMITS.fileBytes) {
+      throw new Error("\u5355\u4EFD\u7535\u8DEF\u6587\u4EF6\u8FC7\u5927\uFF0C\u6700\u591A\u652F\u6301 " + LIMITS.fileBytes + " \u5B57\u8282");
+    }
+  }
+  function checkWorkspaceBackupSize(size) {
+    if (size > WORKSPACE_BACKUP_MAX_BYTES) {
+      const maximumMebibytes = WORKSPACE_BACKUP_MAX_BYTES / (1024 * 1024);
+      throw new Error("\u5DE5\u4F5C\u533A\u5907\u4EFD\u6700\u591A\u652F\u6301 " + maximumMebibytes + " MiB");
+    }
+  }
+  async function readExperimentFile(file) {
+    checkWorkspaceBackupSize(file.size);
+    const content = await file.text();
+    try {
+      return JSON.parse(content);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new Error("\u65E0\u6CD5\u8BFB\u53D6 JSON\u3002\u8BF7\u9009\u7528\u5BFC\u51FA\u7684\u7535\u8DEF JSON \u6587\u4EF6\u6216\u6574\u4EFD\u5B9E\u9A8C\u5907\u4EFD");
+      }
+      throw error;
+    }
   }
   async function openSharedWorkbench() {
     try {
@@ -18944,11 +18934,11 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
       return;
     }
     try {
-      if (file.size > SHARED_WORKSPACE.maxBytes) {
-        throw new Error("\u5DE5\u4F5C\u533A\u5907\u4EFD\u8D85\u51FA\u4E86\u5171\u4EAB\u5B58\u6863\u7684\u5927\u5C0F\u9650\u5236");
+      const parsed = await readExperimentFile(file);
+      if (!parsed || !Object.hasOwn(parsed, "projects")) {
+        throw new Error("\u8FC1\u5165\u5171\u4EAB\u5DE5\u4F5C\u533A\u9700\u8981\u6574\u4EFD\u5B9E\u9A8C\u5907\u4EFD\u3002\u5355\u4EFD\u7535\u8DEF\u8BF7\u7528\u300C\u5BFC\u5165\u7535\u8DEF\u300D\u6253\u5F00");
       }
-      const source = await file.text();
-      const candidate = validateWorkspace(JSON.parse(source));
+      const candidate = validateWorkspace(parsed);
       if (sharedRevision !== "" || pendingWrites > 0 || dirtyExperiments.size > 0) {
         throw new Error("\u5F53\u524D\u5DF2\u6709\u5171\u4EAB\u5B58\u6863\u6216\u672A\u4FDD\u5B58\u6539\u52A8\uFF0C\u8BF7\u7528\u300C\u5BFC\u5165\u7535\u8DEF\u300D\u8FFD\u52A0\u5907\u4EFD");
       }
@@ -18996,23 +18986,16 @@ RAM\u5185\u5BB9\u5C5E\u4E8E\u6613\u5931\u8FD0\u884C\u72B6\u6001\u3002\u65AD\u753
       return;
     }
     try {
-      if (file.size > LIMITS.fileBytes) {
-        throw new Error("\u7535\u8DEF\u6587\u4EF6\u8FC7\u5927\uFF0C\u6700\u591A\u652F\u6301 " + LIMITS.fileBytes + " \u5B57\u8282");
-      }
-      const content = await file.text();
-      const parsed = JSON.parse(content);
-      if (parsed.projects) {
+      const parsed = await readExperimentFile(file);
+      if (parsed && Object.hasOwn(parsed, "projects")) {
         await importWorkspaceBackup(parsed);
       } else {
+        checkCircuitFileSize(file.size);
         const candidate = restoreSavedProject(parsed);
         requestExperimentSwitch(openNewExperiment.bind(null, candidate));
       }
     } catch (error) {
-      let message = "\u7535\u8DEF\u6587\u4EF6\u65E0\u6CD5\u89E3\u6790\uFF0C\u8BF7\u68C0\u67E5 JSON \u683C\u5F0F";
-      if (!(error instanceof SyntaxError)) {
-        message = error.message;
-      }
-      toast(message, "error");
+      toast(error.message, "error");
     }
     input.value = "";
   }

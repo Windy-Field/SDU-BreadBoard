@@ -336,7 +336,7 @@ async function testWiredMemory() {
     assert.equal(JSON.stringify(circuit), before, "逻辑图不能改变RAM内容");
     let bidirectional = 0;
     for (const block of diagram.blocks) {
-        if (block.chipId === "U1") {
+        if (block.id === "U1") {
             for (const terminal of block.terminals) {
                 if (terminal.direction === "bidirectional") {
                     bidirectional = bidirectional + 1;
